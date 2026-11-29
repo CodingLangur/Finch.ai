@@ -1,7 +1,8 @@
+import asyncio
 import logging
 import re
 from enum import Enum
-from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
+from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -20,7 +21,7 @@ from .temporal import (
 
 from ..config import AppConfig, config as default_config
 from ..compression import ContextCompressionPipeline, CompressionStats
-from ..memory import SlidingWindowBuffer, PersonaManager, FactsManager
+from ..memory import SlidingWindowBuffer, PersonaManager, FactsManager, FactConsolidator, Attachment
 from ..providers.base import BaseLLMProvider, ModelInfo, StreamChunk
 from ..providers.ollama_provider import OllamaProvider
 from ..providers.gemini_provider import GeminiProvider
@@ -37,11 +38,14 @@ from ..storage import (
 )
 from ..retrieval import (
     BaseEmbedder,
+    DocumentIndexer,
+    DocumentSearchResult,
     get_embedder,
     HybridSearchResult,
     SearchResult,
     SessionTranscript,
     load_session_transcript,
+    search_documents_hybrid,
     search_hybrid,
     search_keyword,
 )
@@ -56,6 +60,7 @@ from ..agent import (
     PYTHON_INTERPRETER_TOOL,
     READ_FILE_TOOL,
     RUN_TERMINAL_COMMAND_TOOL,
+    SEARCH_DOCS_TOOL,
     SEARCH_PAST_CONVERSATIONS_TOOL,
     TOOL_CATEGORIES,
     TOOL_NAME_TO_CATEGORY,
@@ -183,6 +188,14 @@ class AIAssistant:
         self.tool_dispatcher = ToolDispatcher(self)
         self.tool_confirmation_callback = None
 
+        self.facts_manager = FactsManager(storage=self.archive)
+        self.consolidator = FactConsolidator(
+            facts_manager=self.facts_manager,
+            min_confidence=getattr(self.config, "fact_extraction_min_confidence", 0.7),
+        )
+        self._turns_since_fact_extraction: int = 0
+        self._bg_fact_tasks: Set[asyncio.Task] = set()
+
         # Create the initial active session in SQLite
         self.current_session: SessionRecord = self.archive.create_session(
             model=self.active_model,
@@ -266,7 +279,7 @@ class AIAssistant:
         if self.is_tool_category_enabled("web"):
             tools.extend(WEB_TOOLS)
         if self.is_tool_category_enabled("files"):
-            tools.extend([READ_FILE_TOOL, WRITE_FILE_TOOL, LIST_DIRECTORY_TOOL])
+            tools.extend([READ_FILE_TOOL, WRITE_FILE_TOOL, LIST_DIRECTORY_TOOL, SEARCH_DOCS_TOOL])
         return tools
 
     def build_effective_system_prompt(self, include_temporal: bool = False) -> str:
@@ -480,6 +493,41 @@ class AIAssistant:
         count = self.archive.wipe_all_facts()
         self.refresh_system_prompt()
         return count
+
+    def prune_facts(self) -> int:
+        """Delete expired temporal facts and refresh system prompt if any were removed."""
+        count = self.facts_manager.prune_expired_facts()
+        if count > 0:
+            self.refresh_system_prompt()
+        return count
+
+    async def consolidate_facts(
+        self, session_id: Optional[str] = None, recent_turns: int = 8
+    ) -> Dict[str, int]:
+        """Extract durable facts from recent session turns and consolidate into memory."""
+        target_id = session_id or self.current_session.id
+        msgs = self.archive.get_messages(target_id, include_system=False)
+        turns = [
+            {"role": m.role, "content": m.content}
+            for m in msgs[-recent_turns:]
+            if m.role in ("user", "assistant")
+        ]
+        stats = await self.consolidator.consolidate(
+            turns=turns,
+            provider=self.provider,
+            model=self.active_model,
+            source_session_id=target_id,
+        )
+        if stats.get("added", 0) or stats.get("updated", 0) or stats.get("pruned", 0):
+            self.refresh_system_prompt()
+        return stats
+
+    async def _background_consolidate(self, session_id: str) -> None:
+        """Run background fact extraction without interrupting the user."""
+        try:
+            await self.consolidate_facts(session_id=session_id)
+        except Exception as e:
+            logger.debug("Background fact consolidation skipped: %s", e)
 
     def export_transcript_markdown(
         self, session_id: Optional[str] = None, output_path: Optional[str] = None
@@ -949,18 +997,40 @@ class AIAssistant:
         enable_tools: bool = True,
         max_turns: Optional[int] = None,
         prefetched_context: Optional[str] = None,
+        attachments: Optional[List[Attachment]] = None,
     ) -> AsyncGenerator[StreamChunk, None]:
         """Process user input, stream model response, execute tools, and persist turn.
         
         In Chat mode: Restricts tools strictly to memory retrieval and enforces a single retrieval cycle.
         In Agent mode: Executes sequential tool calls in a multi-turn while loop until completion.
         """
+        effective_input = user_input
+        image_attachments: List[Attachment] = []
+        if attachments:
+            from pathlib import Path
+
+            text_blocks: List[str] = []
+            for att in attachments:
+                if att.kind == "image":
+                    image_attachments.append(att)
+                elif att.extracted_text is not None:
+                    fname = Path(att.path).name
+                    text_blocks.append(f"[Attached file: {fname}]\n```\n{att.extracted_text}\n```")
+            if text_blocks:
+                effective_input = f"{user_input}\n\n" + "\n\n".join(text_blocks)
+
         # 1. Add user message to sliding-window memory and persist to SQLite
-        self.memory.add_user_message(user_input)
+        self.memory.add_user_message(effective_input, attachments=image_attachments or None)
+        user_msg_meta = (
+            {"attachments": [a.to_metadata() for a in attachments]}
+            if attachments
+            else None
+        )
         user_msg_id = self.archive.add_message(
             session_id=self.current_session.id,
             role="user",
-            content=user_input,
+            content=effective_input,
+            metadata=user_msg_meta,
         )
 
         # 2. Zero-Turn Implicit Memory Prefetch: if triggered and not pre-supplied
@@ -1277,6 +1347,17 @@ class AIAssistant:
                 metadata=turn_meta,
             )
 
+            if getattr(self.config, "auto_extract_facts", True):
+                self._turns_since_fact_extraction += 1
+                interval = max(1, int(getattr(self.config, "fact_extraction_interval", 4)))
+                if self._turns_since_fact_extraction >= interval:
+                    self._turns_since_fact_extraction = 0
+                    task = asyncio.create_task(
+                        self._background_consolidate(self.current_session.id)
+                    )
+                    self._bg_fact_tasks.add(task)
+                    task.add_done_callback(self._bg_fact_tasks.discard)
+
         except Exception:
             # If generation fails, remove the last user message from in-memory buffer
             if len(self.memory._messages) > 0 and self.memory._messages[-1].content == user_input:
@@ -1299,6 +1380,69 @@ class AIAssistant:
                 content=sys_prompt,
             )
         return self.current_session
+
+    def resume_session(
+        self, session_id: str, keep_current_model: bool = True
+    ) -> SessionRecord:
+        """Resume an archived session by reloading its recent turns into the sliding window."""
+        clean_id = (session_id or "").strip()
+        session = self.archive.get_session(clean_id)
+        if not session and clean_id and not clean_id.startswith("sess_"):
+            session = self.archive.get_session(f"sess_{clean_id}")
+        if not session:
+            raise ValueError(f"Session '{session_id}' not found.")
+
+        turns = [
+            m
+            for m in self.archive.get_messages(session.id, include_system=False)
+            if m.role in ("user", "assistant")
+        ]
+
+        self.clear_history()
+
+        max_msgs = self.memory.max_messages
+        if session.summary and len(turns) >= max_msgs:
+            self.memory.add_user_message(
+                f"[Prior Session Summary]: {session.summary}"
+            )
+            recent_turns = turns[-(max_msgs - 1) :] if max_msgs > 1 else []
+        else:
+            recent_turns = turns[-max_msgs:]
+
+        for msg in recent_turns:
+            if msg.role == "user":
+                self.memory.add_user_message(msg.content)
+            elif msg.role == "assistant":
+                self.memory.add_assistant_message(msg.content, thinking=msg.thinking)
+
+        resumed_count = int((session.metadata or {}).get("resumed_count", 0)) + 1
+        self.archive.update_session_metadata(
+            session.id, {"resumed_count": resumed_count}
+        )
+        refreshed = self.archive.get_session(session.id) or session
+        self.current_session = refreshed
+
+        if not keep_current_model and session.model and session.model != "default":
+            self.set_model(session.model)
+
+        return self.current_session
+
+    def fork_session(
+        self,
+        session_id: Optional[str] = None,
+        up_to_turn: Optional[int] = None,
+        title: Optional[str] = None,
+    ) -> SessionRecord:
+        """Branch a session (optionally up to a 1-indexed turn) into a new session and resume it."""
+        target_id = session_id or self.current_session.id
+        cloned = self.archive.clone_session_up_to(
+            source_session_id=target_id,
+            max_turn=up_to_turn,
+            title=title,
+        )
+        if not cloned:
+            raise ValueError(f"Session '{target_id}' not found.")
+        return self.resume_session(cloned.id, keep_current_model=True)
 
     async def summarize_session(
         self, session_id: Optional[str] = None
@@ -1388,6 +1532,37 @@ class AIAssistant:
             include_system=include_system,
             archive=self.archive,
         )
+
+    async def index_documents(
+        self, path: str, force: bool = False, progress_cb: Optional[Any] = None
+    ) -> Dict[str, int]:
+        """Index a local file or directory into the RAG document store."""
+        indexer = DocumentIndexer(archive=self.archive, embedder=self.embedder)
+        return await indexer.index_path(path, force=force, progress_cb=progress_cb)
+
+    async def search_documents(
+        self, query: str, limit: int = 5
+    ) -> List[DocumentSearchResult]:
+        """Execute hybrid FTS5 + sqlite-vec RRF search over indexed local documents."""
+        return await search_documents_hybrid(
+            query=query,
+            limit=limit,
+            k=self.config.rrf_k,
+            archive=self.archive,
+            embedder=self.embedder,
+        )
+
+    def list_documents(self, limit: int = 100) -> List[Dict[str, Any]]:
+        """List all indexed local documents."""
+        return self.archive.list_documents(limit=limit)
+
+    def delete_document(self, doc_id_or_path: str) -> bool:
+        """Delete an indexed document by ID or path."""
+        return self.archive.delete_document(doc_id_or_path)
+
+    def clear_documents(self) -> int:
+        """Remove all indexed local documents."""
+        return self.archive.clear_documents()
 
     def run_maintenance(self, vacuum: bool = True) -> Dict[str, Any]:
         """Perform database health check, WAL checkpoint, query planner optimization, and optional VACUUM."""

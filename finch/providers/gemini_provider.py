@@ -148,13 +148,25 @@ class GeminiProvider(BaseLLMProvider):
                     contents.append({"role": "function", "parts": [part]})
                 continue
 
-            # Standard user message
+            # Standard user message (with optional multimodal attachments)
             gemini_role = "user"
-            part = {"text": content}
+            user_parts: List[Dict[str, Any]] = []
+            if content:
+                user_parts.append({"text": content})
+            for att in msg.get("attachments") or []:
+                if att.get("kind") == "image" and att.get("data_b64"):
+                    user_parts.append({
+                        "inline_data": {
+                            "mime_type": att.get("mime_type", "image/png"),
+                            "data": att["data_b64"],
+                        }
+                    })
+            if not user_parts:
+                user_parts.append({"text": ""})
             if contents and contents[-1]["role"] == gemini_role:
-                contents[-1]["parts"].append(part)
+                contents[-1]["parts"].extend(user_parts)
             else:
-                contents.append({"role": gemini_role, "parts": [part]})
+                contents.append({"role": gemini_role, "parts": user_parts})
 
         return system_instruction, contents
 

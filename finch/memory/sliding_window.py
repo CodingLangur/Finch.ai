@@ -1,6 +1,6 @@
 """Sliding-Window in-memory message buffer."""
 from typing import Any, Dict, List, Optional
-from .message import ChatMessage, Role
+from .message import Attachment, ChatMessage, Role
 
 
 class SlidingWindowBuffer:
@@ -39,9 +39,11 @@ class SlidingWindowBuffer:
         self._messages.append(message)
         self._prune()
 
-    def add_user_message(self, content: str) -> ChatMessage:
+    def add_user_message(
+        self, content: str, attachments: Optional[List[Attachment]] = None
+    ) -> ChatMessage:
         """Helper to create and append a user message."""
-        msg = ChatMessage.user(content)
+        msg = ChatMessage.user(content, attachments=attachments)
         self.add_message(msg)
         return msg
 

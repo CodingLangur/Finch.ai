@@ -149,12 +149,34 @@ class SQLiteArchive:
                         fact TEXT NOT NULL,
                         category TEXT NOT NULL DEFAULT 'general',
                         created_at TEXT NOT NULL,
-                        updated_at TEXT NOT NULL
+                        updated_at TEXT NOT NULL,
+                        source_session_id TEXT,
+                        confidence REAL NOT NULL DEFAULT 1.0,
+                        last_verified_at TEXT,
+                        expires_at TEXT
                     );
                     """
                 )
+                # Backward-compatible migrations for existing user_facts tables
+                existing_fact_cols = {
+                    row[1]
+                    for row in conn.execute("PRAGMA table_info(user_facts);").fetchall()
+                }
+                for col_name, col_def in (
+                    ("source_session_id", "TEXT"),
+                    ("confidence", "REAL NOT NULL DEFAULT 1.0"),
+                    ("last_verified_at", "TEXT"),
+                    ("expires_at", "TEXT"),
+                ):
+                    if col_name not in existing_fact_cols:
+                        conn.execute(
+                            f"ALTER TABLE user_facts ADD COLUMN {col_name} {col_def};"
+                        )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_user_facts_category ON user_facts(category);"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_user_facts_expires_at ON user_facts(expires_at);"
                 )
 
                 # FTS5 Virtual Table for Fast Lexical Search
@@ -209,6 +231,84 @@ class SQLiteArchive:
                         conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild');")
                 except Exception:
                     pass
+
+                # Local Document RAG Tables
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS documents (
+                        id TEXT PRIMARY KEY,
+                        path TEXT UNIQUE NOT NULL,
+                        title TEXT NOT NULL,
+                        content_hash TEXT NOT NULL,
+                        chunk_count INTEGER NOT NULL DEFAULT 0,
+                        indexed_at TEXT NOT NULL,
+                        metadata TEXT NOT NULL DEFAULT '{}'
+                    );
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS document_chunks (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        document_id TEXT NOT NULL,
+                        chunk_index INTEGER NOT NULL,
+                        content TEXT NOT NULL,
+                        tokens INTEGER NOT NULL DEFAULT 0,
+                        FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+                    );
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_document_chunks_doc_id ON document_chunks(document_id);"
+                )
+                conn.execute(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS document_chunks_fts USING fts5(
+                        content,
+                        document_id UNINDEXED,
+                        content='document_chunks',
+                        content_rowid='id'
+                    );
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS document_chunks_ai AFTER INSERT ON document_chunks BEGIN
+                        INSERT INTO document_chunks_fts(rowid, content, document_id)
+                        VALUES (new.id, new.content, new.document_id);
+                    END;
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS document_chunks_ad AFTER DELETE ON document_chunks BEGIN
+                        INSERT INTO document_chunks_fts(document_chunks_fts, rowid, content, document_id)
+                        VALUES('delete', old.id, old.content, old.document_id);
+                    END;
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS document_chunks_au AFTER UPDATE ON document_chunks BEGIN
+                        INSERT INTO document_chunks_fts(document_chunks_fts, rowid, content, document_id)
+                        VALUES('delete', old.id, old.content, old.document_id);
+                        INSERT INTO document_chunks_fts(rowid, content, document_id)
+                        VALUES (new.id, new.content, new.document_id);
+                    END;
+                    """
+                )
+                if getattr(self, "_vec_enabled", False):
+                    try:
+                        conn.execute(
+                            f"""
+                            CREATE VIRTUAL TABLE IF NOT EXISTS document_chunks_vec USING vec0(
+                                chunk_id INTEGER PRIMARY KEY,
+                                embedding FLOAT[{self.embedding_dim}]
+                            );
+                            """
+                        )
+                    except Exception:
+                        pass
 
                 # sqlite-vec Virtual Table for Session Summary Semantic Embeddings
                 if getattr(self, "_vec_enabled", False):
@@ -440,6 +540,124 @@ class SQLiteArchive:
                 )
                 return cursor.rowcount > 0
 
+    def update_session_metadata(
+        self, session_id: str, metadata_updates: Dict[str, Any]
+    ) -> bool:
+        """Merge key-value updates into a session's JSON metadata."""
+        session = self.get_session(session_id)
+        if not session:
+            return False
+        merged = dict(session.metadata or {})
+        merged.update(metadata_updates)
+        now = utc_now_iso()
+        with self._lock:
+            conn = self._get_connection()
+            with conn:
+                cursor = conn.execute(
+                    """
+                    UPDATE sessions
+                    SET metadata = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (json.dumps(merged), now, session.id),
+                )
+                return cursor.rowcount > 0
+
+    def clone_session_up_to(
+        self,
+        source_session_id: str,
+        new_session_id: Optional[str] = None,
+        max_turn: Optional[int] = None,
+        title: Optional[str] = None,
+    ) -> Optional[SessionRecord]:
+        """Clone a session and its turns up to `max_turn` (1-indexed non-system) into a new session."""
+        source = self.get_session(source_session_id)
+        if not source:
+            return None
+
+        all_messages = self.get_messages(source.id, include_system=True)
+        system_msgs = [m for m in all_messages if m.role == "system"]
+        non_system_msgs = [m for m in all_messages if m.role != "system"]
+
+        if max_turn is not None:
+            if max_turn < 0:
+                raise ValueError("max_turn must be >= 0")
+            non_system_msgs = non_system_msgs[:max_turn]
+
+        selected_msgs = system_msgs + non_system_msgs
+        new_sid = new_session_id or f"sess_{uuid.uuid4().hex[:12]}"
+        new_title = title or f"{source.title} (fork)"
+        now = utc_now_iso()
+
+        new_meta = dict(source.metadata or {})
+        new_meta["parent_session_id"] = source.id
+        new_meta["forked_from_turn"] = (
+            max_turn if max_turn is not None else len(non_system_msgs)
+        )
+
+        with self._lock:
+            conn = self._get_connection()
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO sessions (id, title, summary, model, mode, created_at, updated_at, metadata)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_sid,
+                        new_title,
+                        source.summary if max_turn is None else None,
+                        source.model,
+                        source.mode,
+                        now,
+                        now,
+                        json.dumps(new_meta),
+                    ),
+                )
+                for msg in selected_msgs:
+                    content_to_store = msg.content
+                    msg_meta = dict(msg.metadata or {})
+                    if (
+                        self.compress_large_messages
+                        and len(msg.content.encode("utf-8"))
+                        >= self.compression_threshold_bytes
+                    ):
+                        comp_content, was_comp = self.compressor.compress_text(
+                            msg.content
+                        )
+                        if was_comp:
+                            content_to_store = comp_content
+                            msg_meta["compressed"] = True
+                            msg_meta["algo"] = self.compressor.algorithm
+                            msg_meta["raw_chars"] = len(msg.content)
+                    conn.execute(
+                        """
+                        INSERT INTO messages (session_id, role, content, thinking, tokens, timestamp, metadata)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            new_sid,
+                            msg.role,
+                            content_to_store,
+                            msg.thinking,
+                            msg.tokens,
+                            msg.timestamp,
+                            json.dumps(msg_meta),
+                        ),
+                    )
+
+        return SessionRecord(
+            id=new_sid,
+            title=new_title,
+            summary=source.summary if max_turn is None else None,
+            model=source.model,
+            mode=source.mode,
+            created_at=now,
+            updated_at=now,
+            metadata=new_meta,
+            message_count=len(selected_msgs),
+        )
+
     def delete_session(self, session_id: str) -> bool:
         """Delete session and cascade delete all its messages and vector embeddings."""
         with self._lock:
@@ -592,7 +810,14 @@ class SQLiteArchive:
 
             return {"sessions_imported": sessions_imported, "messages_imported": messages_imported}
 
-    def add_fact(self, fact: str, category: str = "general") -> int:
+    def add_fact(
+        self,
+        fact: str,
+        category: str = "general",
+        source_session_id: Optional[str] = None,
+        confidence: float = 1.0,
+        expires_at: Optional[str] = None,
+    ) -> int:
         """Store a verified user fact in long-term memory."""
         clean_fact = fact.strip()
         if not clean_fact:
@@ -603,39 +828,122 @@ class SQLiteArchive:
             with conn:
                 cursor = conn.execute(
                     """
-                    INSERT INTO user_facts (fact, category, created_at, updated_at)
-                    VALUES (?, ?, ?, ?)
+                    INSERT INTO user_facts (
+                        fact, category, created_at, updated_at,
+                        source_session_id, confidence, last_verified_at, expires_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (clean_fact, category.strip().lower(), now, now),
+                    (
+                        clean_fact,
+                        category.strip().lower() or "general",
+                        now,
+                        now,
+                        source_session_id,
+                        float(confidence),
+                        now,
+                        expires_at,
+                    ),
                 )
                 return cursor.lastrowid
 
-    def list_facts(self, category: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
+    def list_facts(
+        self,
+        category: Optional[str] = None,
+        limit: int = 100,
+        include_expired: bool = False,
+    ) -> List[Dict[str, Any]]:
         """Retrieve user facts from long-term memory."""
+        now = utc_now_iso()
+        expiry_clause = "" if include_expired else " AND (expires_at IS NULL OR expires_at >= ?)"
         with self._lock:
             conn = self._get_connection()
             if category:
+                params: Tuple[Any, ...] = (
+                    (category.strip().lower(), limit)
+                    if include_expired
+                    else (category.strip().lower(), now, limit)
+                )
                 rows = conn.execute(
-                    """
-                    SELECT id, fact, category, created_at, updated_at
+                    f"""
+                    SELECT id, fact, category, created_at, updated_at,
+                           source_session_id, confidence, last_verified_at, expires_at
                     FROM user_facts
-                    WHERE category = ?
+                    WHERE category = ?{expiry_clause}
                     ORDER BY id ASC
                     LIMIT ?
                     """,
-                    (category.strip().lower(), limit),
+                    params,
                 ).fetchall()
             else:
+                where_clause = "" if include_expired else "WHERE (expires_at IS NULL OR expires_at >= ?)"
+                params = (limit,) if include_expired else (now, limit)
                 rows = conn.execute(
-                    """
-                    SELECT id, fact, category, created_at, updated_at
+                    f"""
+                    SELECT id, fact, category, created_at, updated_at,
+                           source_session_id, confidence, last_verified_at, expires_at
                     FROM user_facts
+                    {where_clause}
                     ORDER BY id ASC
                     LIMIT ?
                     """,
-                    (limit,),
+                    params,
                 ).fetchall()
             return [dict(r) for r in rows]
+
+    def update_fact(
+        self,
+        fact_id: int,
+        fact: Optional[str] = None,
+        category: Optional[str] = None,
+        confidence: Optional[float] = None,
+        expires_at: Optional[str] = None,
+        touch: bool = True,
+    ) -> bool:
+        """Update an existing user fact's content, category, confidence, or verification timestamp."""
+        now = utc_now_iso()
+        updates: List[str] = ["updated_at = ?"]
+        params: List[Any] = [now]
+        if touch:
+            updates.append("last_verified_at = ?")
+            params.append(now)
+        if fact is not None:
+            clean = fact.strip()
+            if not clean:
+                raise ValueError("Fact cannot be empty.")
+            updates.append("fact = ?")
+            params.append(clean)
+        if category is not None:
+            updates.append("category = ?")
+            params.append(category.strip().lower() or "general")
+        if confidence is not None:
+            updates.append("confidence = ?")
+            params.append(float(confidence))
+        if expires_at is not None:
+            updates.append("expires_at = ?")
+            params.append(expires_at)
+
+        params.append(fact_id)
+        with self._lock:
+            conn = self._get_connection()
+            with conn:
+                cursor = conn.execute(
+                    f"UPDATE user_facts SET {', '.join(updates)} WHERE id = ?",
+                    tuple(params),
+                )
+                return cursor.rowcount > 0
+
+    def prune_expired_facts(self) -> int:
+        """Delete user facts whose expires_at timestamp is in the past."""
+        now = utc_now_iso()
+        with self._lock:
+            conn = self._get_connection()
+            with conn:
+                cursor = conn.execute(
+                    "DELETE FROM user_facts WHERE expires_at IS NOT NULL AND expires_at < ?",
+                    (now,),
+                )
+                return cursor.rowcount
 
     def delete_fact(self, fact_id: int) -> bool:
         """Delete a user fact by ID."""
@@ -1264,6 +1572,222 @@ class SQLiteArchive:
                 "main_db_size_before": stats_before["total_size_bytes"],
                 "main_db_size_after": stats_after["total_size_bytes"],
             }
+
+    # =========================================================================
+    # Local Document RAG Storage & Search
+    # =========================================================================
+
+    def get_document_by_path(self, path: str) -> Optional[Dict[str, Any]]:
+        """Fetch an indexed document record by its file path."""
+        with self._lock:
+            conn = self._get_connection()
+            row = conn.execute(
+                "SELECT * FROM documents WHERE path = ?", (path,)
+            ).fetchone()
+            if not row:
+                return None
+            rec = dict(row)
+            try:
+                rec["metadata"] = json.loads(rec.get("metadata") or "{}")
+            except Exception:
+                rec["metadata"] = {}
+            return rec
+
+    def upsert_document(
+        self,
+        path: str,
+        title: str,
+        content_hash: str,
+        chunks: List[Dict[str, Any]],
+        embeddings: Optional[List[List[float]]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """Insert or replace an indexed document, its chunks, and optional vector embeddings."""
+        now = utc_now_iso()
+        meta_json = json.dumps(metadata or {})
+
+        with self._lock:
+            conn = self._get_connection()
+            with conn:
+                existing = conn.execute(
+                    "SELECT id FROM documents WHERE path = ?", (path,)
+                ).fetchone()
+                if existing:
+                    doc_id = existing["id"]
+                    if getattr(self, "_vec_enabled", False):
+                        try:
+                            conn.execute(
+                                "DELETE FROM document_chunks_vec WHERE chunk_id IN "
+                                "(SELECT id FROM document_chunks WHERE document_id = ?)",
+                                (doc_id,),
+                            )
+                        except Exception:
+                            pass
+                    conn.execute(
+                        "DELETE FROM document_chunks WHERE document_id = ?", (doc_id,)
+                    )
+                    conn.execute(
+                        """
+                        UPDATE documents
+                        SET title = ?, content_hash = ?, chunk_count = ?, indexed_at = ?, metadata = ?
+                        WHERE id = ?
+                        """,
+                        (title, content_hash, len(chunks), now, meta_json, doc_id),
+                    )
+                else:
+                    doc_id = f"doc_{uuid.uuid4().hex[:12]}"
+                    conn.execute(
+                        """
+                        INSERT INTO documents (id, path, title, content_hash, chunk_count, indexed_at, metadata)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (doc_id, path, title, content_hash, len(chunks), now, meta_json),
+                    )
+
+                for idx, chunk in enumerate(chunks):
+                    content = chunk["content"]
+                    tokens = int(chunk.get("tokens", max(1, len(content) // 4)))
+                    cur = conn.execute(
+                        """
+                        INSERT INTO document_chunks (document_id, chunk_index, content, tokens)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (doc_id, idx, content, tokens),
+                    )
+                    chunk_id = cur.lastrowid
+                    if (
+                        embeddings
+                        and idx < len(embeddings)
+                        and getattr(self, "_vec_enabled", False)
+                    ):
+                        try:
+                            import sqlite_vec
+
+                            conn.execute(
+                                "INSERT INTO document_chunks_vec(chunk_id, embedding) VALUES (?, ?)",
+                                (chunk_id, sqlite_vec.serialize_float32(embeddings[idx])),
+                            )
+                        except Exception:
+                            pass
+
+        return doc_id
+
+    def list_documents(self, limit: int = 100) -> List[Dict[str, Any]]:
+        """List indexed local documents."""
+        with self._lock:
+            conn = self._get_connection()
+            rows = conn.execute(
+                """
+                SELECT id, path, title, content_hash, chunk_count, indexed_at, metadata
+                FROM documents
+                ORDER BY indexed_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            result: List[Dict[str, Any]] = []
+            for row in rows:
+                d = dict(row)
+                try:
+                    d["metadata"] = json.loads(d.get("metadata") or "{}")
+                except Exception:
+                    d["metadata"] = {}
+                result.append(d)
+            return result
+
+    def delete_document(self, doc_id_or_path: str) -> bool:
+        """Delete an indexed document and its chunks/vectors by ID or path."""
+        with self._lock:
+            conn = self._get_connection()
+            with conn:
+                row = conn.execute(
+                    "SELECT id FROM documents WHERE id = ? OR path = ?",
+                    (doc_id_or_path, doc_id_or_path),
+                ).fetchone()
+                if not row:
+                    return False
+                doc_id = row["id"]
+                if getattr(self, "_vec_enabled", False):
+                    try:
+                        conn.execute(
+                            "DELETE FROM document_chunks_vec WHERE chunk_id IN "
+                            "(SELECT id FROM document_chunks WHERE document_id = ?)",
+                            (doc_id,),
+                        )
+                    except Exception:
+                        pass
+                cur = conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+                return cur.rowcount > 0
+
+    def clear_documents(self) -> int:
+        """Remove all indexed documents and chunks."""
+        with self._lock:
+            conn = self._get_connection()
+            with conn:
+                if getattr(self, "_vec_enabled", False):
+                    try:
+                        conn.execute("DELETE FROM document_chunks_vec;")
+                    except Exception:
+                        pass
+                cur = conn.execute("DELETE FROM documents;")
+                return cur.rowcount
+
+    def search_document_chunks_fts(
+        self, query: str, limit: int = 10
+    ) -> List[Dict[str, Any]]:
+        """Lexical FTS5 BM25 search across indexed document chunks."""
+        clean_q = (query or "").strip()
+        if not clean_q:
+            return []
+        safe_q = " ".join(f'"{tok}"' for tok in clean_q.replace('"', " ").split() if tok)
+        if not safe_q:
+            return []
+        with self._lock:
+            conn = self._get_connection()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT dc.id AS chunk_id, dc.document_id, dc.chunk_index, dc.content,
+                           d.path, d.title, bm25(document_chunks_fts) AS bm25_score
+                    FROM document_chunks_fts f
+                    JOIN document_chunks dc ON dc.id = f.rowid
+                    JOIN documents d ON d.id = dc.document_id
+                    WHERE document_chunks_fts MATCH ?
+                    ORDER BY bm25_score ASC
+                    LIMIT ?
+                    """,
+                    (safe_q, limit),
+                ).fetchall()
+                return [dict(r) for r in rows]
+            except Exception:
+                return []
+
+    def search_document_chunks_vec(
+        self, query_vector: List[float], limit: int = 10
+    ) -> List[Dict[str, Any]]:
+        """Semantic vector search across indexed document chunks using sqlite-vec."""
+        if not getattr(self, "_vec_enabled", False) or not query_vector:
+            return []
+        import sqlite_vec
+
+        with self._lock:
+            conn = self._get_connection()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT v.chunk_id, v.distance, dc.document_id, dc.chunk_index, dc.content,
+                           d.path, d.title
+                    FROM document_chunks_vec v
+                    JOIN document_chunks dc ON dc.id = v.chunk_id
+                    JOIN documents d ON d.id = dc.document_id
+                    WHERE v.embedding MATCH ? AND k = ?
+                    ORDER BY v.distance ASC
+                    """,
+                    (sqlite_vec.serialize_float32(query_vector), limit),
+                ).fetchall()
+                return [dict(r) for r in rows]
+            except Exception:
+                return []
 
     def close(self) -> None:
         """Close database connection cleanly after running PRAGMA optimize and checkpoint."""

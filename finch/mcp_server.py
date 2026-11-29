@@ -36,7 +36,12 @@ from fastmcp import FastMCP
 from finch.config import AppConfig
 from finch.storage import SQLiteArchive
 from finch.memory import FactsManager, PersonaManager
-from finch.retrieval import search_hybrid, load_session_transcript, get_embedder
+from finch.retrieval import (
+    search_hybrid,
+    search_documents_hybrid,
+    load_session_transcript,
+    get_embedder,
+)
 from finch.compression import ContextCompressionPipeline
 from finch.core.assistant import AIAssistant, AssistantMode
 from finch.core.temporal import TEMPORAL_PATTERN
@@ -317,6 +322,46 @@ def compress_context(
         "savings_pct": stats.savings_pct if stats else 0.0,
         "transforms_applied": stats.transforms_applied if stats else [],
     }
+
+
+@mcp.tool()
+async def finch_search_docs(query: str, limit: int = 5) -> List[Dict[str, Any]]:
+    """Search locally indexed documents using hybrid FTS5 + sqlite-vec RRF retrieval.
+
+    Args:
+        query: Search query string.
+        limit: Maximum number of matching chunks to return (default: 5).
+    """
+    logger.info("finch_search_docs called: query='%s', limit=%d", query, limit)
+    archive = get_archive()
+    embedder = get_embedder()
+    results = await search_documents_hybrid(
+        query=query, limit=limit, archive=archive, embedder=embedder
+    )
+    return [r.to_dict() for r in results]
+
+
+@mcp.tool()
+async def finch_consolidate_memory(session_id: Optional[str] = None) -> Dict[str, Any]:
+    """Extract durable user facts from recent turns, consolidate duplicates, and prune expired facts.
+
+    Args:
+        session_id: Optional session ID to consolidate (defaults to most recent session).
+    """
+    logger.info("finch_consolidate_memory called: session_id=%s", session_id)
+    cfg = get_config()
+    archive = get_archive()
+    target_id = session_id
+    if not target_id:
+        sessions = archive.list_sessions(limit=1)
+        if not sessions:
+            return {"added": 0, "updated": 0, "touched": 0, "skipped": 0, "pruned": 0}
+        target_id = sessions[0].id
+    assistant = AIAssistant(config=cfg, archive=archive)
+    try:
+        return await assistant.consolidate_facts(session_id=target_id)
+    finally:
+        assistant.close()
 
 
 # =============================================================================

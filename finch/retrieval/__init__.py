@@ -1,6 +1,8 @@
 """Retrieval subsystem for Finch.ai: vector embeddings, cosine ranking (sqlite-vec), and Reciprocal Rank Fusion."""
 from .embeddings import BaseEmbedder, MockEmbedder, OllamaEmbedder, get_embedder
+from .indexer import DocumentIndexer, chunk_text
 from .search import (
+    DocumentSearchResult,
     SearchResult,
     TranscriptTurn,
     SessionTranscript,
@@ -9,6 +11,7 @@ from .search import (
     load_session_transcript,
     search_hybrid,
     search_hybrid_sync,
+    search_documents_hybrid,
 )
 
 __all__ = [
@@ -16,6 +19,9 @@ __all__ = [
     "MockEmbedder",
     "OllamaEmbedder",
     "get_embedder",
+    "DocumentIndexer",
+    "chunk_text",
+    "DocumentSearchResult",
     "SearchResult",
     "TranscriptTurn",
     "SessionTranscript",
@@ -24,4 +30,5 @@ __all__ = [
     "load_session_transcript",
     "search_hybrid",
     "search_hybrid_sync",
+    "search_documents_hybrid",
 ]

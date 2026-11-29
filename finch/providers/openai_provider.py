@@ -118,10 +118,28 @@ class OpenAICompatibleProvider(BaseLLMProvider):
             if role == "model":
                 role = "assistant"
 
-            item: Dict[str, Any] = {
-                "role": role,
-                "content": content if content is not None else "",
-            }
+            attachments = msg.get("attachments") or []
+            image_atts = [a for a in attachments if a.get("kind") == "image" and a.get("data_b64")]
+
+            if role == "user" and image_atts:
+                content_parts: List[Dict[str, Any]] = [
+                    {"type": "text", "text": content if content is not None else ""}
+                ]
+                for att in image_atts:
+                    mime = att.get("mime_type", "image/png")
+                    content_parts.append({
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{mime};base64,{att['data_b64']}"},
+                    })
+                item: Dict[str, Any] = {
+                    "role": role,
+                    "content": content_parts,
+                }
+            else:
+                item = {
+                    "role": role,
+                    "content": content if content is not None else "",
+                }
 
             if role == "assistant" and msg.get("tool_calls"):
                 item["tool_calls"] = msg["tool_calls"]

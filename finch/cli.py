@@ -88,6 +88,13 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Run a single query and exit (useful for automated testing/scripts)",
     )
+    parser.add_argument(
+        "--resume",
+        nargs="?",
+        const="last",
+        default=None,
+        help="Resume an archived session on startup (default: most recent previous session, or pass session ID/prefix)",
+    )
     return parser.parse_args()
 
 
@@ -135,6 +142,9 @@ async def main_async() -> None:
 
     assistant = AIAssistant(config=config)
     cli = InteractiveCLI(assistant=assistant)
+
+    if args.resume:
+        cli.handle_resume_command(args.resume)
 
     if args.query:
         # Non-interactive single query

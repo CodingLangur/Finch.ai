@@ -151,6 +151,16 @@ class AppConfig:
     prefetch_max_tokens: int = field(
         default_factory=lambda: int(os.getenv("PREFETCH_MAX_TOKENS", "350"))
     )
+    # Automatic Fact Extraction & Memory Consolidation
+    auto_extract_facts: bool = field(
+        default_factory=lambda: os.getenv("AUTO_EXTRACT_FACTS", "true").lower() in ("true", "1", "yes")
+    )
+    fact_extraction_interval: int = field(
+        default_factory=lambda: int(os.getenv("FACT_EXTRACTION_INTERVAL", "4"))
+    )
+    fact_extraction_min_confidence: float = field(
+        default_factory=lambda: float(os.getenv("FACT_EXTRACTION_MIN_CONFIDENCE", "0.7"))
+    )
 
 
 # Global singleton configuration

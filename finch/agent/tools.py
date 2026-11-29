@@ -289,11 +289,36 @@ FETCH_WEB_PAGE_TOOL: Dict[str, Any] = {
 
 # --- Tool Groupings & Category Mappings ---
 
+SEARCH_DOCS_TOOL: Dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "search_docs",
+        "description": (
+            "Search locally indexed documents (code, markdown, PDFs) using hybrid lexical (FTS5) "
+            "and semantic (sqlite-vec) retrieval. Use when the user asks about indexed project files or docs."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Search query or topic to look up in indexed documents.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of document chunks to return (default: 5).",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+}
+
 TOOL_CATEGORIES: Dict[str, List[Dict[str, Any]]] = {
     "terminal": [RUN_TERMINAL_COMMAND_TOOL],
     "python": [PYTHON_INTERPRETER_TOOL],
     "web": [WEB_SEARCH_TOOL, FETCH_WEB_PAGE_TOOL],
-    "files": [READ_FILE_TOOL, WRITE_FILE_TOOL, LIST_DIRECTORY_TOOL],
+    "files": [READ_FILE_TOOL, WRITE_FILE_TOOL, LIST_DIRECTORY_TOOL, SEARCH_DOCS_TOOL],
     "memory": [
         SEARCH_PAST_CONVERSATIONS_TOOL,
         LOAD_SESSION_TRANSCRIPT_TOOL,
@@ -308,6 +333,7 @@ TOOL_NAME_TO_CATEGORY: Dict[str, str] = {
     "read_file": "files",
     "write_file": "files",
     "list_directory": "files",
+    "search_docs": "files",
     "search_past_conversations": "memory",
     "load_session_transcript": "memory",
     "save_user_fact": "memory",
@@ -330,6 +356,7 @@ AGENT_ACTION_TOOLS: List[Dict[str, Any]] = [
     READ_FILE_TOOL,
     WRITE_FILE_TOOL,
     LIST_DIRECTORY_TOOL,
+    SEARCH_DOCS_TOOL,
 ]
 
 WEB_TOOLS: List[Dict[str, Any]] = [
@@ -494,6 +521,24 @@ class ToolDispatcher:
                 return transcript.formatted_transcript
             except Exception as e:
                 return f"Error loading transcript for session '{session_id}': {e}"
+
+        elif tool_name == "search_docs":
+            query = str(args.get("query") or "").strip()
+            if not query:
+                return "Error: search_docs requires a non-empty query."
+            limit = _safe_int(args.get("limit"), 5, min_val=1, max_val=20)
+            try:
+                hits = await self.assistant.search_documents(query=query, limit=limit)
+                if not hits:
+                    return f"No indexed document chunks matched '{query}'."
+                lines = [f"Found {len(hits)} indexed document chunk(s) for '{query}':"]
+                for i, h in enumerate(hits, start=1):
+                    lines.append(
+                        f"\n[{i}] {h.title} ({h.path}, chunk #{h.chunk_index}, RRF={h.rrf_score:.4f}):\n{h.content}"
+                    )
+                return "\n".join(lines)
+            except Exception as e:
+                return f"Error searching indexed documents: {e}"
 
         # 3. Long-Term Fact Store Tools
         elif tool_name == "save_user_fact":

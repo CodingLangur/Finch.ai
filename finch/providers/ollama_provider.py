@@ -64,9 +64,18 @@ class OllamaProvider(BaseLLMProvider):
     ) -> AsyncGenerator[StreamChunk, None]:
         """Stream chat tokens from Ollama with real-time telemetry extraction and tool call support."""
         url = f"{self.base_url}/api/chat"
+        ollama_messages: List[Dict[str, Any]] = []
+        for m in messages:
+            cleaned = {k: v for k, v in m.items() if k != "attachments"}
+            atts = m.get("attachments") or []
+            images = [a["data_b64"] for a in atts if a.get("kind") == "image" and a.get("data_b64")]
+            if images:
+                cleaned["images"] = images
+            ollama_messages.append(cleaned)
+
         payload: Dict[str, Any] = {
             "model": model,
-            "messages": messages,
+            "messages": ollama_messages,
             "stream": True,
         }
         if options:

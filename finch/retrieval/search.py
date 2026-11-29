@@ -386,3 +386,108 @@ def search_hybrid_sync(
                 db_path=db_path,
             )
         )
+
+
+@dataclass
+class DocumentSearchResult:
+    """Represents a fused document chunk match from FTS5 + sqlite-vec RRF."""
+    chunk_id: int
+    document_id: str
+    path: str
+    title: str
+    chunk_index: int
+    content: str
+    rrf_score: float
+    lexical_rank: Optional[int] = None
+    semantic_rank: Optional[int] = None
+    cosine_distance: Optional[float] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "chunk_id": self.chunk_id,
+            "document_id": self.document_id,
+            "path": self.path,
+            "title": self.title,
+            "chunk_index": self.chunk_index,
+            "content": self.content,
+            "rrf_score": round(self.rrf_score, 6),
+            "lexical_rank": self.lexical_rank,
+            "semantic_rank": self.semantic_rank,
+            "cosine_distance": round(self.cosine_distance, 4) if self.cosine_distance is not None else None,
+        }
+
+
+async def search_documents_hybrid(
+    query: str,
+    limit: int = 5,
+    k: int = 60,
+    lexical_weight: float = 1.0,
+    semantic_weight: float = 1.0,
+    archive: Optional[SQLiteArchive] = None,
+    embedder: Optional[BaseEmbedder] = None,
+    db_path: Optional[str] = None,
+) -> List[DocumentSearchResult]:
+    """Hybrid search across indexed local documents using FTS5 BM25 + sqlite-vec RRF."""
+    clean_query = (query or "").strip()
+    if not clean_query:
+        return []
+
+    should_close = False
+    if archive is None:
+        archive = SQLiteArchive(db_path=db_path or "conversations.db")
+        should_close = True
+    if embedder is None:
+        embedder = get_embedder()
+
+    try:
+        chunk_scores: Dict[int, float] = {}
+        chunk_data: Dict[int, Dict[str, Any]] = {}
+        lex_ranks: Dict[int, int] = {}
+        sem_ranks: Dict[int, int] = {}
+        sem_dists: Dict[int, float] = {}
+
+        # 1. Lexical FTS5 retrieval
+        lex_hits = archive.search_document_chunks_fts(clean_query, limit=limit * 3)
+        for rank_idx, hit in enumerate(lex_hits, start=1):
+            cid = hit["chunk_id"]
+            lex_ranks[cid] = rank_idx
+            chunk_data[cid] = hit
+            chunk_scores[cid] = chunk_scores.get(cid, 0.0) + lexical_weight / (k + rank_idx)
+
+        # 2. Semantic sqlite-vec retrieval
+        if archive.has_vec_support():
+            try:
+                query_vec = await embedder.embed_text(clean_query)
+                sem_hits = archive.search_document_chunks_vec(query_vec, limit=limit * 3)
+                for rank_idx, hit in enumerate(sem_hits, start=1):
+                    cid = hit["chunk_id"]
+                    sem_ranks[cid] = rank_idx
+                    sem_dists[cid] = float(hit["distance"])
+                    if cid not in chunk_data:
+                        chunk_data[cid] = hit
+                    chunk_scores[cid] = chunk_scores.get(cid, 0.0) + semantic_weight / (k + rank_idx)
+            except Exception:
+                pass
+
+        sorted_cids = sorted(chunk_scores.keys(), key=lambda c: chunk_scores[c], reverse=True)
+        results: List[DocumentSearchResult] = []
+        for cid in sorted_cids[:limit]:
+            row = chunk_data[cid]
+            results.append(
+                DocumentSearchResult(
+                    chunk_id=cid,
+                    document_id=row["document_id"],
+                    path=row["path"],
+                    title=row["title"],
+                    chunk_index=row["chunk_index"],
+                    content=row["content"],
+                    rrf_score=chunk_scores[cid],
+                    lexical_rank=lex_ranks.get(cid),
+                    semantic_rank=sem_ranks.get(cid),
+                    cosine_distance=sem_dists.get(cid),
+                )
+            )
+        return results
+    finally:
+        if should_close:
+            archive.close()

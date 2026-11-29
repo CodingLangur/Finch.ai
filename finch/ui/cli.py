@@ -21,6 +21,7 @@ from rich.markup import escape
 from ..compression.pipeline import CompressionStats
 from ..core.assistant import AIAssistant, AssistantMode
 from ..core.temporal import TEMPORAL_PATTERN
+from ..memory import Attachment, load_attachment
 from ..providers.base import StreamStats
 
 
@@ -106,6 +107,7 @@ class InteractiveCLI:
             enable_history_search=True,
         )
         self._last_search_sessions: List[str] = []
+        self._pending_attachments: List[Attachment] = []
 
     async def prompt_tool_confirmation(self, tool_name: str, args: Dict[str, Any]) -> bool:
         """Prompt user for interactive confirmation before executing a tool in 'ask' mode."""
@@ -193,6 +195,8 @@ class InteractiveCLI:
         table.add_row("/search <query>", "Exact-term & keyword search across past messages (FTS5)")
         table.add_row("/hybrid <query>", "Semantic & Hybrid Search combining FTS5 and sqlite-vec (RRF)")
         table.add_row("/transcript [#|id]", "View full dialogue transcript by result number or session ID")
+        table.add_row("/resume [#|id]", "Resume an archived session by result number, ID, or prefix")
+        table.add_row("/fork [turn]", "Branch current session (optionally up to turn #) into a new session")
         table.add_row("/new [title]", "Start a fresh session and clear in-memory context")
         table.add_row("/provider [name] [key] [url]", "View current provider, switch (ollama|gemini|openai), or configure endpoint/key")
         table.add_row("/providers", "List all supported providers, endpoints, and statuses")
@@ -202,7 +206,11 @@ class InteractiveCLI:
         table.add_row("/tools [cat] [off|ask|auto]", "Tool policy: OFF, ASK (Confirm with User), or AUTO (Full Control)")
         table.add_row("/remember <fact>", "Store an enduring fact or preference in long-term memory")
         table.add_row("/forget <id>", "Remove a fact from long-term memory")
-        table.add_row("/facts, /memory", "List all persistent facts stored in long-term memory")
+        table.add_row("/facts [prune|auto on|off]", "List facts, prune expired facts, or toggle auto-extraction")
+        table.add_row("/consolidate", "Extract & consolidate durable facts from current session")
+        table.add_row("/attach <path|list|clear>", "Attach an image, PDF, or text/code file to your next prompt")
+        table.add_row("/index <path>", "Index local files/directories for hybrid RAG search")
+        table.add_row("/docs [list|search|remove|clear]", "Inspect, search, or manage indexed local documents")
         table.add_row("/compress [on|off|stats]", "Toggle or inspect Headroom context compression")
         table.add_row("/persona [reload|edit|adapt|wipe]", "View, reload, adapt, or reset personality.md")
         table.add_row("/wipe [current|all|persona|memory]", "Wipe conversation history (active or all), persona, or memory facts")
@@ -688,7 +696,29 @@ class InteractiveCLI:
             self.console.print(f"[yellow]Fact #{fid} not found in memory.[/yellow]\n")
 
     def handle_facts_command(self, arg: str) -> None:
-        """Display all stored facts in long-term memory."""
+        """Display all stored facts, prune expired ones, or toggle auto-extraction."""
+        sub = (arg or "").strip().lower()
+        if sub == "prune":
+            pruned = self.assistant.prune_facts()
+            self.console.print(f"[bold green]✓ Pruned {pruned} expired fact(s) from memory.[/bold green]\n")
+            return
+        if sub.startswith("auto"):
+            parts = sub.split()
+            if len(parts) == 1:
+                state = "ON" if self.assistant.config.auto_extract_facts else "OFF"
+                self.console.print(f"[cyan]Automatic fact extraction is currently [bold]{state}[/bold].[/cyan]\n")
+                return
+            val = parts[1]
+            if val in ("on", "true", "1", "enable"):
+                self.assistant.config.auto_extract_facts = True
+                self.console.print("[bold green]✓ Automatic background fact extraction enabled.[/bold green]\n")
+            elif val in ("off", "false", "0", "disable"):
+                self.assistant.config.auto_extract_facts = False
+                self.console.print("[yellow]Automatic background fact extraction disabled.[/yellow]\n")
+            else:
+                self.console.print("[yellow]Usage: /facts auto [on|off][/yellow]\n")
+            return
+
         facts = self.assistant.list_user_facts()
         if not facts:
             self.console.print("[yellow]No facts stored in long-term memory yet. Use /remember <fact> to add one.[/yellow]\n")
@@ -709,7 +739,135 @@ class InteractiveCLI:
             )
 
         self.console.print(table)
-        self.console.print("[dim]Use [bold cyan]/remember <fact>[/bold cyan] to add or [bold cyan]/forget <id>[/bold cyan] to delete.[/dim]\n")
+        self.console.print("[dim]Use [bold cyan]/remember <fact>[/bold cyan] to add, [bold cyan]/forget <id>[/bold cyan] to delete, or [bold cyan]/consolidate[/bold cyan] to extract.[/dim]\n")
+
+    async def handle_consolidate_command(self) -> None:
+        """Run on-demand fact extraction and memory consolidation for the active session."""
+        with self.console.status("[bold cyan]Extracting and consolidating session facts...[/bold cyan]"):
+            try:
+                stats = await self.assistant.consolidate_facts()
+            except Exception as e:
+                self.console.print(f"[bold red]Fact consolidation failed:[/bold red] {escape(str(e))}\n")
+                return
+
+        self.console.print(
+            "[bold green]✓ Memory consolidation complete:[/bold green] "
+            f"[cyan]+{stats.get('added', 0)} added[/cyan], "
+            f"[yellow]{stats.get('updated', 0)} updated[/yellow], "
+            f"[dim]{stats.get('touched', 0)} verified, {stats.get('pruned', 0)} expired pruned[/dim]\n"
+        )
+
+    def handle_attach_command(self, arg: str) -> None:
+        """Queue an image, PDF, or text/code file for the next user prompt."""
+        raw = (arg or "").strip()
+        if not raw:
+            self.console.print("[yellow]Usage: /attach <filepath | list | clear>[/yellow]\n")
+            return
+        sub = raw.lower()
+        if sub == "list":
+            if not self._pending_attachments:
+                self.console.print("[dim]No attachments queued for the next prompt.[/dim]\n")
+                return
+            for idx, att in enumerate(self._pending_attachments, start=1):
+                self.console.print(
+                    f"  {idx}. [cyan]{escape(os.path.basename(att.path))}[/cyan] "
+                    f"({att.kind}, {att.mime_type}, {att.size_bytes} bytes)"
+                )
+            self.console.print()
+            return
+        if sub == "clear":
+            count = len(self._pending_attachments)
+            self._pending_attachments.clear()
+            self.console.print(f"[yellow]Cleared {count} queued attachment(s).[/yellow]\n")
+            return
+
+        try:
+            att = load_attachment(raw)
+        except Exception as e:
+            self.console.print(f"[bold red]Failed to attach file:[/bold red] {escape(str(e))}\n")
+            return
+
+        self._pending_attachments.append(att)
+        self.console.print(
+            f"[bold green]📎 Attached:[/bold green] [cyan]{escape(os.path.basename(att.path))}[/cyan] "
+            f"([dim]{att.kind}, {att.size_bytes} bytes[/dim]) — will be sent with your next prompt.\n"
+        )
+
+    async def handle_index_command(self, arg: str) -> None:
+        """Index a local file or directory into the hybrid RAG document store."""
+        target = (arg or "").strip()
+        if not target:
+            self.console.print("[yellow]Usage: /index <file_or_directory_path>[/yellow]\n")
+            return
+        with self.console.status(f"[bold cyan]Indexing '{escape(target)}'...[/bold cyan]"):
+            try:
+                stats = await self.assistant.index_documents(target)
+            except Exception as e:
+                self.console.print(f"[bold red]Indexing failed:[/bold red] {escape(str(e))}\n")
+                return
+        self.console.print(
+            "[bold green]✓ Document indexing complete:[/bold green] "
+            f"[cyan]{stats.get('indexed', 0)} indexed[/cyan], "
+            f"[dim]{stats.get('skipped', 0)} unchanged/skipped, "
+            f"{stats.get('errors', 0)} errors (total {stats.get('total', 0)})[/dim]\n"
+        )
+
+    async def handle_docs_command(self, arg: str) -> None:
+        """List, search, remove, or clear indexed local documents."""
+        raw = (arg or "").strip()
+        parts = raw.split(maxsplit=1)
+        sub = parts[0].lower() if parts else "list"
+        rest = parts[1].strip() if len(parts) > 1 else ""
+
+        if sub == "clear":
+            removed = self.assistant.clear_documents()
+            self.console.print(f"[yellow]Cleared {removed} indexed document(s).[/yellow]\n")
+            return
+
+        if sub in ("remove", "rm", "delete"):
+            if not rest:
+                self.console.print("[yellow]Usage: /docs remove <doc_id_or_path>[/yellow]\n")
+                return
+            ok = self.assistant.delete_document(rest)
+            if ok:
+                self.console.print(f"[bold green]✓ Removed indexed document '{escape(rest)}'.[/bold green]\n")
+            else:
+                self.console.print(f"[bold red]Document '{escape(rest)}' not found.[/bold red]\n")
+            return
+
+        if sub == "search":
+            if not rest:
+                self.console.print("[yellow]Usage: /docs search <query>[/yellow]\n")
+                return
+            with self.console.status(f"[bold cyan]Searching indexed docs for '{escape(rest)}'...[/bold cyan]"):
+                hits = await self.assistant.search_documents(rest, limit=5)
+            if not hits:
+                self.console.print(f"[yellow]No indexed document chunks matched '{escape(rest)}'.[/yellow]\n")
+                return
+            for idx, h in enumerate(hits, start=1):
+                preview = h.content.replace("\n", " ")
+                if len(preview) > 180:
+                    preview = preview[:177] + "..."
+                self.console.print(
+                    f"[bold cyan][{idx}][/bold cyan] [bold white]{escape(h.title)}[/bold white] "
+                    f"[dim](chunk #{h.chunk_index}, RRF={h.rrf_score:.4f})[/dim]\n    {escape(preview)}"
+                )
+            self.console.print()
+            return
+
+        docs = self.assistant.list_documents()
+        if not docs:
+            self.console.print("[yellow]No local documents indexed yet. Use /index <path> to index files.[/yellow]\n")
+            return
+        table = Table(title=f"📚 Indexed Local Documents ({len(docs)})", box=ROUNDED, header_style="bold cyan")
+        table.add_column("ID", style="yellow", width=16)
+        table.add_column("Title", style="bold white")
+        table.add_column("Chunks", justify="right", style="cyan", width=8)
+        table.add_column("Path", style="dim")
+        for d in docs:
+            table.add_row(d["id"], d["title"], str(d["chunk_count"]), d["path"])
+        self.console.print(table)
+        self.console.print("[dim]Use [bold cyan]/docs search <query>[/bold cyan] or [bold cyan]/docs remove <id>[/bold cyan].[/dim]\n")
 
     def handle_export_command(self, arg: str) -> None:
         """Export conversation data, persona, or readable transcripts (Markdown / HTML)."""
@@ -1235,6 +1393,77 @@ class InteractiveCLI:
                 box=ROUNDED,
             )
         )
+
+    def handle_resume_command(self, session_ref: str) -> None:
+        """Resume an archived session by result index, session ID, or prefix."""
+        raw_target = (session_ref or "").strip()
+        if not raw_target:
+            self.console.print("[yellow]Usage: /resume <# | session_id | prefix | last>[/yellow]\n")
+            return
+
+        if raw_target.lower() == "last":
+            sessions = self.assistant.list_sessions(limit=2)
+            current_id = self.assistant.current_session.id
+            candidates = [s for s in sessions if s.id != current_id] or sessions
+            if not candidates:
+                self.console.print("[yellow]No archived sessions found to resume.[/yellow]\n")
+                return
+            target_id = candidates[0].id
+        else:
+            target_id = self._resolve_target_session_id(raw_target) or raw_target
+
+        try:
+            session = self.assistant.resume_session(target_id)
+        except ValueError:
+            matches = []
+            if hasattr(self.assistant, "archive") and hasattr(self.assistant.archive, "get_matching_session_ids"):
+                matches = self.assistant.archive.get_matching_session_ids(target_id)
+            if len(matches) > 1:
+                match_list = "\n".join(f"  • [cyan]{m}[/cyan]" for m in matches)
+                self.console.print(
+                    f"[bold yellow]Prefix '{escape(target_id)}' matches multiple sessions:[/bold yellow]\n"
+                    f"{match_list}\n"
+                    f"[dim]Please specify more characters or use the result index number.[/dim]\n"
+                )
+            else:
+                self.console.print(f"[bold red]Session '{escape(target_id)}' not found.[/bold red]\n")
+            return
+
+        loaded_msgs = [m for m in self.assistant.memory.get_messages() if m.role != "system"]
+        self.console.print(
+            f"[bold green]✔ Resumed session:[/bold green] [cyan]{escape(session.title)}[/cyan] "
+            f"([dim]{escape(session.id)}[/dim], {len(loaded_msgs)} context turns loaded)\n"
+        )
+        for m in loaded_msgs[-2:]:
+            role_label = "[bold cyan]You[/bold cyan]" if m.role == "user" else "[bold green]Finch[/bold green]"
+            preview = m.content.replace("\n", " ")
+            if len(preview) > 140:
+                preview = preview[:137] + "..."
+            self.console.print(f"  {role_label}: {escape(preview)}")
+        if loaded_msgs:
+            self.console.print()
+
+    def handle_fork_command(self, arg: str) -> None:
+        """Fork the current session (optionally up to a 1-indexed turn) into a new session."""
+        raw = (arg or "").strip()
+        up_to_turn: Optional[int] = None
+        if raw:
+            if not raw.isdigit() or int(raw) < 1:
+                self.console.print("[yellow]Usage: /fork [turn_number] (turn_number must be >= 1)[/yellow]\n")
+                return
+            up_to_turn = int(raw)
+
+        try:
+            forked = self.assistant.fork_session(up_to_turn=up_to_turn)
+        except Exception as e:
+            self.console.print(f"[bold red]Failed to fork session:[/bold red] {escape(str(e))}\n")
+            return
+
+        turn_info = f" up to turn {up_to_turn}" if up_to_turn is not None else ""
+        self.console.print(
+            f"[bold green]⑂ Forked session{turn_info}:[/bold green] "
+            f"[cyan]{escape(forked.title)}[/cyan] ([dim]{escape(forked.id)}[/dim])\n"
+        )
     def handle_maintenance_command(self) -> None:
         """Execute database maintenance (WAL checkpoint, integrity check, PRAGMA optimize, VACUUM)."""
         with self.console.status("[bold cyan]Running SQLite maintenance and vacuum...[/bold cyan]"):
@@ -1492,6 +1721,14 @@ class InteractiveCLI:
                 self.handle_transcript_command(arg)
                 return True
 
+            elif command == "/resume":
+                self.handle_resume_command(arg)
+                return True
+
+            elif command == "/fork":
+                self.handle_fork_command(arg)
+                return True
+
             elif command in ("/new", "/newsession"):
                 self.handle_new_session_command(arg)
                 return True
@@ -1598,6 +1835,10 @@ class InteractiveCLI:
                 self.handle_facts_command(arg)
                 return True
 
+            elif command == "/consolidate":
+                await self.handle_consolidate_command()
+                return True
+
             elif command == "/buffer":
                 self.handle_buffer_command()
                 return True
@@ -1651,6 +1892,18 @@ class InteractiveCLI:
                 self.handle_timeout_command(arg)
                 return True
 
+            elif command == "/attach":
+                self.handle_attach_command(arg)
+                return True
+
+            elif command == "/index":
+                await self.handle_index_command(arg)
+                return True
+
+            elif command == "/docs":
+                await self.handle_docs_command(arg)
+                return True
+
             else:
                 self.console.print(f"[yellow]Unknown command '{command}'. Type /help for available commands.[/yellow]\n")
                 return True
@@ -1675,8 +1928,18 @@ class InteractiveCLI:
             self.console.print("[dim cyan]⚡ Implicit memory prefetch triggered (planning/schedule query)...[/dim cyan]")
             prefetched_context = await self.assistant.prefetch_temporal_memories(user_text)
 
+        pending_atts = list(self._pending_attachments)
+        self._pending_attachments.clear()
+        if pending_atts:
+            names = ", ".join(os.path.basename(a.path) for a in pending_atts)
+            self.console.print(f"[dim cyan]📎 Attachments included: {escape(names)}[/dim cyan]")
+
         try:
-            async for chunk in self.assistant.chat_stream(user_text, prefetched_context=prefetched_context):
+            async for chunk in self.assistant.chat_stream(
+                user_text,
+                prefetched_context=prefetched_context,
+                attachments=pending_atts or None,
+            ):
                 if chunk.persona_updated:
                     persona_was_updated = True
 
